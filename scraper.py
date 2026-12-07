@@ -1,6 +1,7 @@
 import json
 import os
 import re
+import time
 from datetime import datetime
 from urllib.parse import quote
 
@@ -52,7 +53,6 @@ def detecter_statut(texte: str) -> str:
 def scraper_2ememain(page, cp: str) -> list[dict]:
     """Recherche d'annonces immobilières de particuliers sur 2ememain.be"""
     resultats = []
-    # Catégorie Immobilier sur 2ememain : /l/fr/immobilier/
     url = f"https://www.2ememain.be/q/{quote(cp)}/immobilier/"
     try:
         page.goto(url, wait_until="domcontentloaded", timeout=30000)
@@ -74,7 +74,6 @@ def scraper_2ememain(page, cp: str) -> list[dict]:
             page.goto(lien, wait_until="domcontentloaded", timeout=25000)
             page.wait_for_timeout(1500)
 
-            # Tentative de clic sur un bouton d'affichage du téléphone si présent
             for btn in page.locator("button, a").all():
                 txt = (btn.inner_text() or "").lower()
                 if "afficher" in txt and ("numéro" in txt or "téléphone" in txt or "toon" in txt):
@@ -89,7 +88,6 @@ def scraper_2ememain(page, cp: str) -> list[dict]:
             soup = BeautifulSoup(html, "html.parser")
             body_text = soup.get_text(" ", strip=True)
 
-            # Filtre basique pour exclure les annonces marquées professionnel / agence
             if "professionnel" in body_text.lower() and "particulier" not in body_text.lower():
                 continue
 
@@ -105,7 +103,9 @@ def scraper_2ememain(page, cp: str) -> list[dict]:
                 "telephone": tel or "Non visible",
                 "statut": statut,
                 "lien": lien,
+                "notes": "",
             })
+            time.sleep(0.8)
         except Exception as e:
             print(f"[2ememain] Erreur fiche {lien}: {e}")
 
@@ -141,6 +141,7 @@ def scraper_portail_generique(page, nom_source: str, url: str, cp: str) -> list[
                     "telephone": "Voir fiche",
                     "statut": detecter_statut(bloc_text),
                     "lien": full_url,
+                    "notes": "",
                 })
                 if len(resultats) >= MAX_ANNONCES_PAR_SOURCE:
                     break
@@ -169,6 +170,7 @@ def collecter_annonces() -> list[dict]:
 
         for cp in CODES_POSTAUX:
             toutes.extend(scraper_2ememain(page, cp))
+            time.sleep(1.2)
 
             urls_portails = [
                 ("Immoweb", f"https://www.immoweb.be/fr/recherche/maison-et-appartement/a-{TRANSACTION}/{cp}"),
@@ -177,6 +179,7 @@ def collecter_annonces() -> list[dict]:
             ]
             for nom, url in urls_portails:
                 toutes.extend(scraper_portail_generique(page, nom, url, cp))
+                time.sleep(1.2)
 
         browser.close()
 
@@ -187,16 +190,14 @@ def synchroniser_sheet(annonces: list[dict]):
     sheet = get_sheet()
     valeurs = sheet.get_all_values()
 
-    # S'assure que la première ligne contient les 6 en-têtes attendus
-    entetes = ["Date", "Source", "Adresse / Secteur", "Téléphone", "Statut", "Lien"]
+    entetes = ["Date", "Source", "Adresse / Secteur", "Téléphone", "Statut", "Lien", "Notes"]
     if not valeurs:
         sheet.append_row(entetes)
         valeurs = [entetes]
 
-    # Indexe les lignes existantes par URL (colonne F = index 5)
     index_par_lien = {}
     for idx, row in enumerate(valeurs[1:], start=2):
-        if len(row) >= 6 and row[5]:
+        if len(row) >= 6 and row[5].strip():
             index_par_lien[row[5].strip()] = idx
 
     ajouts = 0
@@ -204,23 +205,33 @@ def synchroniser_sheet(annonces: list[dict]):
 
     for item in annonces:
         lien = item["lien"].strip()
+        if not lien:
+            continue
+
         if lien in index_par_lien:
             num_ligne = index_par_lien[lien]
-            ancienne_ligne = valeurs[num_ligne - 1]
-            ancien_statut = ancienne_ligne[4] if len(ancienne_ligne) > 4 else ""
-            if ancien_statut != item["statut"] and item["statut"] != "Disponible":
-                sheet.update_cell(num_ligne, 5, item["statut"])
-                mises_a_jour += 1
+            if num_ligne - 1 < len(valeurs):
+                ancienne_ligne = valeurs[num_ligne - 1]
+                ancien_statut = ancienne_ligne[4] if len(ancienne_ligne) > 4 else ""
+                if ancien_statut != item["statut"] and item["statut"] != "Disponible":
+                    sheet.update_cell(num_ligne, 5, item["statut"])
+                    while len(valeurs[num_ligne - 1]) < 5:
+                        valeurs[num_ligne - 1].append("")
+                    valeurs[num_ligne - 1][4] = item["statut"]
+                    mises_a_jour += 1
         else:
-            sheet.append_row([
+            nouvelle_ligne = [
                 item["date"],
                 item["source"],
                 item["adresse"],
                 item["telephone"],
                 item["statut"],
                 lien,
-            ])
-            index_par_lien[lien] = len(valeurs) + ajouts + 1
+                item.get("notes", ""),
+            ]
+            sheet.append_row(nouvelle_ligne)
+            valeurs.append(nouvelle_ligne)
+            index_par_lien[lien] = len(valeurs)
             ajouts += 1
 
     print(f"Terminé : {ajouts} ajout(s), {mises_a_jour} mise(s) à jour de statut.")
