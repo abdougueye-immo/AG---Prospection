@@ -11,15 +11,95 @@ from google.oauth2.service_account import Credentials
 from playwright.sync_api import sync_playwright
 
 # ==========================================
-# CONFIGURATION À ADAPTER À TES SECTEURS
+# CONFIGURATION STRICTE : VENTE + PARTICULIERS
 # ==========================================
 CODES_POSTAUX = ["4100", "4020", "4040", "4101", "4102", "4500", "4540"]
-TRANSACTION = "vente"  # "vente" ou "location"
-MAX_ANNONCES_PAR_SOURCE = 20
+MAX_ANNONCES_PAR_SOURCE = 25
+# Seuil strict : il faut des signaux clairs de particulier et zéro indice d'agence
+SCORE_MINIMUM = 2
+
+COMMUNES_PAR_CP = {
+    "4100": ["seraing", "ougrée", "4100"],
+    "4020": ["liège", "liege", "bressoux", "jupille", "wandre", "4020"],
+    "4040": ["herstal", "milmort", "vottem", "liers", "4040"],
+    "4101": ["jemeppe", "jemeppe-sur-meuse", "4101"],
+    "4102": ["ougrée", "ougree", "sclidou", "4102"],
+    "4500": ["huy", "ben-ahin", "tihange", "4500"],
+    "4540": ["amay", "ampe", "flône", "jehay", "ombret", "4540"],
+}
 
 SCOPES = [
     "https://www.googleapis.com/auth/spreadsheets",
     "https://www.googleapis.com/auth/drive",
+]
+
+SIGNAUX_AGENCE_FORTS = [
+    "agence",
+    "immobilière",
+    "immobilier",
+    "immo ",
+    "bureau",
+    "ipi",
+    "frais d'agence",
+    "honoraires",
+    "commission",
+    "mandat",
+    "estimation offerte",
+    "notre équipe",
+    "nos bureaux",
+    "srl",
+    "sprl",
+    "sa ",
+    "s.a.",
+    "bv ",
+    "vzw",
+    "asbl",
+    "real estate",
+    "makelaar",
+    "vastgoed",
+    "immoweb",
+    "zimmo",
+    "immovlan",
+]
+
+SIGNAUX_LOCATION = [
+    "à louer",
+    "a louer",
+    "loyer",
+    "€/mois",
+    "eur/mois",
+    "garantie locative",
+    "charges communes",
+    "bail",
+    "colocation",
+    "kot",
+    "te huur",
+]
+
+SIGNAUX_PARTICULIER = [
+    "particulier",
+    "privé",
+    "prive",
+    "propriétaire",
+    "proprietaire",
+    "je vends",
+    "nous vendons",
+    "vend sa maison",
+    "vend son appartement",
+    "vend maison",
+    "vend appartement",
+    "ma maison",
+    "mon appartement",
+    "notre maison",
+    "notre appartement",
+    "notre bien",
+    "sans agence",
+    "sans intermédiaire",
+    "sans intermediaire",
+    "de particulier à particulier",
+    "particulier à particulier",
+    "direct propriétaire",
+    "direct proprietaire",
 ]
 
 
@@ -39,8 +119,18 @@ def get_sheet():
 def nettoyer_telephone(texte: str) -> str:
     if not texte:
         return ""
+    mobile = re.search(r"((?:\+32\s?|0)4\d[\d\s./-]{6,12}\d)", texte)
+    if mobile:
+        return re.sub(r"\s+", " ", mobile.group(1)).strip()
     match = re.search(r"(\+?\d[\d\s./-]{7,15}\d)", texte)
-    return match.group(1).strip() if match else ""
+    return re.sub(r"\s+", " ", match.group(1)).strip() if match else ""
+
+
+def extraire_prix(texte: str) -> str:
+    if not texte:
+        return ""
+    match = re.search(r"(\d{2,3}[\s.]?\d{3}(?:[\s.]?\d{3})?)\s*€", texte)
+    return f"{match.group(1).strip()} €" if match else ""
 
 
 def detecter_statut(texte: str) -> str:
@@ -50,10 +140,79 @@ def detecter_statut(texte: str) -> str:
     return "Disponible"
 
 
-def scraper_2ememain(page, cp: str) -> list[dict]:
-    """Recherche d'annonces immobilières de particuliers sur 2ememain.be"""
+def correspond_au_secteur(texte: str, cp: str) -> bool:
+    t = texte.lower()
+    mots_secteur = COMMUNES_PAR_CP.get(cp, [cp])
+    return any(mot in t for mot in mots_secteur)
+
+
+def est_location(texte: str) -> bool:
+    t = texte.lower()
+    return any(mot in t for mot in SIGNAUX_LOCATION)
+
+
+def evaluer_particulier_strict(texte: str, telephone: str, source: str, cp: str) -> tuple[bool, int, str]:
+    """
+    Retourne (est_valide, score, motif).
+    Rejette immédiatement toute location ou tout indice d'agence.
+    """
+    t = texte.lower()
+
+    if est_location(t):
+        return False, -99, "Rejeté (location détectée)"
+
+    for mot in SIGNAUX_AGENCE_FORTS:
+        if mot in t:
+            return False, -10, f"Rejeté (indice agence : {mot.strip()})"
+
+    if re.search(r"\bbe\s?[01]\d{3}[.\s]?\d{3}[.\s]?\d{3}\b", t):
+        return False, -10, "Rejeté (numéro TVA entreprise BE)"
+
+    score = 0
+    indices = []
+
+    if source == "2ememain":
+        if "professionnel" in t:
+            return False, -10, "Rejeté (vendeur professionnel 2ememain)"
+        if "particulier" in t:
+            score += 3
+            indices.append("particulier 2ememain")
+
+    if source == "Facebook Marketplace":
+        score += 1
+        indices.append("marketplace")
+
+    for mot in SIGNAUX_PARTICULIER:
+        if mot in t:
+            score += 2
+            indices.append(mot)
+
+    if "à vendre" in t or "a vendre" in t or "vente" in t or "maison" in t or "appartement" in t:
+        score += 1
+        indices.append("vente/bien")
+
+    if telephone and re.match(r"^(\+32\s?|0)4\d", telephone):
+        score += 1
+        indices.append("mobile")
+
+    if correspond_au_secteur(t, cp):
+        score += 1
+        indices.append(f"CP {cp}")
+
+    prix = extraire_prix(texte)
+    resume = ", ".join(dict.fromkeys(indices)) if indices else "aucun signal particulier"
+    notes_parties = [f"Score {score} ({resume})"]
+    if prix:
+        notes_parties.append(prix)
+
+    est_valide = score >= SCORE_MINIMUM
+    return est_valide, score, " | ".join(notes_parties)
+
+
+def scraper_2ememain_vente(page, cp: str) -> list[dict]:
+    """Recherche d'annonces immobilières à vendre de particuliers sur 2ememain.be"""
     resultats = []
-    url = f"https://www.2ememain.be/q/{quote(cp)}/immobilier/"
+    url = f"https://www.2ememain.be/q/{quote(cp)}/immobilier/#f:10884"
     try:
         page.goto(url, wait_until="domcontentloaded", timeout=30000)
         page.wait_for_timeout(2500)
@@ -69,7 +228,7 @@ def scraper_2ememain(page, cp: str) -> list[dict]:
             if full_url not in liens:
                 liens.append(full_url)
 
-    for lien in liens[:10]:
+    for lien in liens[:12]:
         try:
             page.goto(lien, wait_until="domcontentloaded", timeout=25000)
             page.wait_for_timeout(1500)
@@ -88,10 +247,11 @@ def scraper_2ememain(page, cp: str) -> list[dict]:
             soup = BeautifulSoup(html, "html.parser")
             body_text = soup.get_text(" ", strip=True)
 
-            if "professionnel" in body_text.lower() and "particulier" not in body_text.lower():
+            tel = nettoyer_telephone(body_text)
+            valide, _, notes = evaluer_particulier_strict(body_text, tel, "2ememain", cp)
+            if not valide:
                 continue
 
-            tel = nettoyer_telephone(body_text)
             statut = detecter_statut(body_text)
             titre = soup.title.string.strip() if soup.title and soup.title.string else f"Secteur {cp}"
             adresse = f"{cp} - {titre[:80]}"
@@ -103,7 +263,7 @@ def scraper_2ememain(page, cp: str) -> list[dict]:
                 "telephone": tel or "Non visible",
                 "statut": statut,
                 "lien": lien,
-                "notes": "",
+                "notes": notes,
             })
             time.sleep(0.8)
         except Exception as e:
@@ -112,8 +272,70 @@ def scraper_2ememain(page, cp: str) -> list[dict]:
     return resultats
 
 
-def scraper_portail_generique(page, nom_source: str, url: str, cp: str) -> list[dict]:
-    """Scan léger des portails belges (Immoweb, Zimmo, Immovlan) pour repérer les liens et statuts."""
+def scraper_facebook_marketplace(page, cp: str) -> list[dict]:
+    """Scan de Facebook Marketplace sur le secteur (vente + filtre anti-agence)."""
+    resultats = []
+    communes = COMMUNES_PAR_CP.get(cp, [cp])
+    requete = f"maison appartement à vendre {communes[0]} {cp}"
+    url = f"https://www.facebook.com/marketplace/search/?query={quote(requete)}"
+
+    try:
+        page.goto(url, wait_until="domcontentloaded", timeout=30000)
+        page.wait_for_timeout(3000)
+        # Léger scroll pour charger davantage de cartes si la page est accessible
+        for _ in range(2):
+            page.mouse.wheel(0, 1200)
+            page.wait_for_timeout(1200)
+    except Exception as e:
+        print(f"[Facebook Marketplace] Erreur chargement {cp}: {e}")
+        return resultats
+
+    current_url = page.url.lower()
+    html = page.content()
+    soup = BeautifulSoup(html, "html.parser")
+    body_text = soup.get_text(" ", strip=True).lower()
+
+    # Détection d'un écran de connexion ou blocage Facebook
+    if "/login" in current_url or ("se connecter" in body_text and "marketplace" not in body_text):
+        print(f"[Facebook Marketplace] Accès limité / connexion requise sur {cp}.")
+        return resultats
+
+    vus = set()
+    for a in soup.find_all("a", href=True):
+        href = a["href"]
+        if "/marketplace/item/" in href:
+            clean_href = href.split("?")[0]
+            full_url = clean_href if clean_href.startswith("http") else f"https://www.facebook.com{clean_href}"
+            if full_url in vus:
+                continue
+            vus.add(full_url)
+
+            bloc_text = a.get_text(" ", strip=True)
+            if not bloc_text and a.parent:
+                bloc_text = a.parent.get_text(" ", strip=True)
+
+            tel = nettoyer_telephone(bloc_text)
+            valide, _, notes = evaluer_particulier_strict(bloc_text, tel, "Facebook Marketplace", cp)
+            if not valide:
+                continue
+
+            resultats.append({
+                "date": datetime.now().strftime("%Y-%m-%d %H:%M"),
+                "source": "Facebook Marketplace",
+                "adresse": f"{cp} - {bloc_text[:80] or 'Bien Marketplace'}",
+                "telephone": tel or "Messagerie FB",
+                "statut": detecter_statut(bloc_text),
+                "lien": full_url,
+                "notes": notes,
+            })
+            if len(resultats) >= MAX_ANNONCES_PAR_SOURCE:
+                break
+
+    return resultats
+
+
+def scraper_portail_vente(page, nom_source: str, url: str, cp: str) -> list[dict]:
+    """Scan des portails belges en vente avec contrôle strict particulier / anti-agence."""
     resultats = []
     try:
         page.goto(url, wait_until="domcontentloaded", timeout=30000)
@@ -125,13 +347,14 @@ def scraper_portail_generique(page, nom_source: str, url: str, cp: str) -> list[
         for a in soup.find_all("a", href=True):
             href = a["href"]
             if any(mot in href.lower() for mot in ["annonce", "detail", "classified", "pand", "maison", "appartement"]):
-                full_url = href if href.startswith("http") else f"https://www.{nom_source.lower()}.be{href}"
+                full_url = href if href.startswith("http") else f"https://{nom_source.lower()}.be{href}"
                 if full_url in vus or not full_url.startswith("http"):
                     continue
                 vus.add(full_url)
 
                 bloc_text = a.parent.get_text(" ", strip=True) if a.parent else a.get_text(" ", strip=True)
-                if "agence" in bloc_text.lower() or "immo " in bloc_text.lower():
+                valide, _, notes = evaluer_particulier_strict(bloc_text, "", nom_source, cp)
+                if not valide:
                     continue
 
                 resultats.append({
@@ -141,7 +364,7 @@ def scraper_portail_generique(page, nom_source: str, url: str, cp: str) -> list[
                     "telephone": "Voir fiche",
                     "statut": detecter_statut(bloc_text),
                     "lien": full_url,
-                    "notes": "",
+                    "notes": notes,
                 })
                 if len(resultats) >= MAX_ANNONCES_PAR_SOURCE:
                     break
@@ -169,16 +392,19 @@ def collecter_annonces() -> list[dict]:
         page = context.new_page()
 
         for cp in CODES_POSTAUX:
-            toutes.extend(scraper_2ememain(page, cp))
+            toutes.extend(scraper_2ememain_vente(page, cp))
             time.sleep(1.2)
 
+            toutes.extend(scraper_facebook_marketplace(page, cp))
+            time.sleep(1.5)
+
             urls_portails = [
-                ("Immoweb", f"https://www.immoweb.be/fr/recherche/maison-et-appartement/a-{TRANSACTION}/{cp}"),
+                ("Immoweb", f"https://www.immoweb.be/fr/recherche/maison-et-appartement/a-vendre/{cp}"),
                 ("Zimmo", f"https://www.zimmo.be/fr/immobiliers/?q={cp}"),
-                ("Immovlan", f"https://immovlan.be/fr/immobilier/a-{TRANSACTION}?postalCodes={cp}"),
+                ("Immovlan", f"https://immovlan.be/fr/immobilier/a-vendre?postalCodes={cp}"),
             ]
             for nom, url in urls_portails:
-                toutes.extend(scraper_portail_generique(page, nom, url, cp))
+                toutes.extend(scraper_portail_vente(page, nom, url, cp))
                 time.sleep(1.2)
 
         browser.close()
