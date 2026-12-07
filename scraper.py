@@ -15,7 +15,6 @@ from playwright.sync_api import sync_playwright
 # ==========================================
 CODES_POSTAUX = ["4100", "4020", "4040", "4101", "4102", "4500", "4540"]
 MAX_ANNONCES_PAR_SOURCE = 25
-# Seuil strict : il faut des signaux clairs de particulier et zéro indice d'agence
 SCORE_MINIMUM = 2
 
 COMMUNES_PAR_CP = {
@@ -116,14 +115,39 @@ def get_sheet():
     return spreadsheet.sheet1
 
 
-def nettoyer_telephone(texte: str) -> str:
-    if not texte:
+def formater_numero_belge(raw: str) -> str:
+    chiffres = re.sub(r"[^\d+]", "", raw)
+    if chiffres.startswith("0032"):
+        chiffres = "+32" + chiffres[4:]
+    # Évite les suites trop courtes ou trop longues (ex. prix, codes postaux, dates)
+    digits_only = re.sub(r"\D", "", chiffres)
+    if len(digits_only) < 9 or len(digits_only) > 12:
         return ""
-    mobile = re.search(r"((?:\+32\s?|0)4\d[\d\s./-]{6,12}\d)", texte)
-    if mobile:
-        return re.sub(r"\s+", " ", mobile.group(1)).strip()
-    match = re.search(r"(\+?\d[\d\s./-]{7,15}\d)", texte)
-    return re.sub(r"\s+", " ", match.group(1)).strip() if match else ""
+    return chiffres
+
+
+def extraire_telephone(soup: BeautifulSoup, texte: str) -> str:
+    # 1. Cherche d'abord un lien tel: explicite
+    for a in soup.find_all("a", href=True):
+        href = a["href"].strip()
+        if href.lower().startswith("tel:"):
+            num = formater_numero_belge(href[4:])
+            if num:
+                return num
+
+    # 2. Cherche en priorité un numéro mobile belge (04xx ou +32 4xx)
+    for match in re.finditer(r"((?:\+32\s?|0032\s?|0)4\d(?:[\s./-]?\d){6,8})", texte):
+        num = formater_numero_belge(match.group(1))
+        if num:
+            return num
+
+    # 3. Cherche un numéro fixe belge (ex. 04..., 085..., 019..., etc.)
+    for match in re.finditer(r"((?:\+32\s?|0032\s?|0)[1-9]\d(?:[\s./-]?\d){6,8})", texte):
+        num = formater_numero_belge(match.group(1))
+        if num:
+            return num
+
+    return ""
 
 
 def extraire_prix(texte: str) -> str:
@@ -152,10 +176,6 @@ def est_location(texte: str) -> bool:
 
 
 def evaluer_particulier_strict(texte: str, telephone: str, source: str, cp: str) -> tuple[bool, int, str]:
-    """
-    Retourne (est_valide, score, motif).
-    Rejette immédiatement toute location ou tout indice d'agence.
-    """
     t = texte.lower()
 
     if est_location(t):
@@ -178,10 +198,6 @@ def evaluer_particulier_strict(texte: str, telephone: str, source: str, cp: str)
             score += 3
             indices.append("particulier 2ememain")
 
-    if source == "Facebook Marketplace":
-        score += 1
-        indices.append("marketplace")
-
     for mot in SIGNAUX_PARTICULIER:
         if mot in t:
             score += 2
@@ -191,7 +207,7 @@ def evaluer_particulier_strict(texte: str, telephone: str, source: str, cp: str)
         score += 1
         indices.append("vente/bien")
 
-    if telephone and re.match(r"^(\+32\s?|0)4\d", telephone):
+    if telephone and re.match(r"^(\+32|0032|0)4\d", telephone):
         score += 1
         indices.append("mobile")
 
@@ -207,6 +223,18 @@ def evaluer_particulier_strict(texte: str, telephone: str, source: str, cp: str)
 
     est_valide = score >= SCORE_MINIMUM
     return est_valide, score, " | ".join(notes_parties)
+
+
+def cliquer_affichage_telephone(page):
+    for btn in page.locator("button, a").all():
+        try:
+            txt = (btn.inner_text() or "").lower()
+            if any(mot in txt for mot in ["afficher le numéro", "afficher numéro", "voir le numéro", "toon nummer"]):
+                btn.click(timeout=2000)
+                page.wait_for_timeout(900)
+                break
+        except Exception:
+            pass
 
 
 def scraper_2ememain_vente(page, cp: str) -> list[dict]:
@@ -232,22 +260,13 @@ def scraper_2ememain_vente(page, cp: str) -> list[dict]:
         try:
             page.goto(lien, wait_until="domcontentloaded", timeout=25000)
             page.wait_for_timeout(1500)
-
-            for btn in page.locator("button, a").all():
-                txt = (btn.inner_text() or "").lower()
-                if "afficher" in txt and ("numéro" in txt or "téléphone" in txt or "toon" in txt):
-                    try:
-                        btn.click(timeout=2000)
-                        page.wait_for_timeout(800)
-                        break
-                    except Exception:
-                        pass
+            cliquer_affichage_telephone(page)
 
             html = page.content()
             soup = BeautifulSoup(html, "html.parser")
             body_text = soup.get_text(" ", strip=True)
 
-            tel = nettoyer_telephone(body_text)
+            tel = extraire_telephone(soup, body_text)
             valide, _, notes = evaluer_particulier_strict(body_text, tel, "2ememain", cp)
             if not valide:
                 continue
@@ -272,68 +291,6 @@ def scraper_2ememain_vente(page, cp: str) -> list[dict]:
     return resultats
 
 
-def scraper_facebook_marketplace(page, cp: str) -> list[dict]:
-    """Scan de Facebook Marketplace sur le secteur (vente + filtre anti-agence)."""
-    resultats = []
-    communes = COMMUNES_PAR_CP.get(cp, [cp])
-    requete = f"maison appartement à vendre {communes[0]} {cp}"
-    url = f"https://www.facebook.com/marketplace/search/?query={quote(requete)}"
-
-    try:
-        page.goto(url, wait_until="domcontentloaded", timeout=30000)
-        page.wait_for_timeout(3000)
-        # Léger scroll pour charger davantage de cartes si la page est accessible
-        for _ in range(2):
-            page.mouse.wheel(0, 1200)
-            page.wait_for_timeout(1200)
-    except Exception as e:
-        print(f"[Facebook Marketplace] Erreur chargement {cp}: {e}")
-        return resultats
-
-    current_url = page.url.lower()
-    html = page.content()
-    soup = BeautifulSoup(html, "html.parser")
-    body_text = soup.get_text(" ", strip=True).lower()
-
-    # Détection d'un écran de connexion ou blocage Facebook
-    if "/login" in current_url or ("se connecter" in body_text and "marketplace" not in body_text):
-        print(f"[Facebook Marketplace] Accès limité / connexion requise sur {cp}.")
-        return resultats
-
-    vus = set()
-    for a in soup.find_all("a", href=True):
-        href = a["href"]
-        if "/marketplace/item/" in href:
-            clean_href = href.split("?")[0]
-            full_url = clean_href if clean_href.startswith("http") else f"https://www.facebook.com{clean_href}"
-            if full_url in vus:
-                continue
-            vus.add(full_url)
-
-            bloc_text = a.get_text(" ", strip=True)
-            if not bloc_text and a.parent:
-                bloc_text = a.parent.get_text(" ", strip=True)
-
-            tel = nettoyer_telephone(bloc_text)
-            valide, _, notes = evaluer_particulier_strict(bloc_text, tel, "Facebook Marketplace", cp)
-            if not valide:
-                continue
-
-            resultats.append({
-                "date": datetime.now().strftime("%Y-%m-%d %H:%M"),
-                "source": "Facebook Marketplace",
-                "adresse": f"{cp} - {bloc_text[:80] or 'Bien Marketplace'}",
-                "telephone": tel or "Messagerie FB",
-                "statut": detecter_statut(bloc_text),
-                "lien": full_url,
-                "notes": notes,
-            })
-            if len(resultats) >= MAX_ANNONCES_PAR_SOURCE:
-                break
-
-    return resultats
-
-
 def scraper_portail_vente(page, nom_source: str, url: str, cp: str) -> list[dict]:
     """Scan des portails belges en vente avec contrôle strict particulier / anti-agence."""
     resultats = []
@@ -353,7 +310,8 @@ def scraper_portail_vente(page, nom_source: str, url: str, cp: str) -> list[dict
                 vus.add(full_url)
 
                 bloc_text = a.parent.get_text(" ", strip=True) if a.parent else a.get_text(" ", strip=True)
-                valide, _, notes = evaluer_particulier_strict(bloc_text, "", nom_source, cp)
+                tel = extraire_telephone(soup, bloc_text)
+                valide, _, notes = evaluer_particulier_strict(bloc_text, tel, nom_source, cp)
                 if not valide:
                     continue
 
@@ -361,7 +319,7 @@ def scraper_portail_vente(page, nom_source: str, url: str, cp: str) -> list[dict
                     "date": datetime.now().strftime("%Y-%m-%d %H:%M"),
                     "source": nom_source,
                     "adresse": f"{cp} - {bloc_text[:80] or 'Bien repéré'}",
-                    "telephone": "Voir fiche",
+                    "telephone": tel or "Non visible",
                     "statut": detecter_statut(bloc_text),
                     "lien": full_url,
                     "notes": notes,
@@ -394,9 +352,6 @@ def collecter_annonces() -> list[dict]:
         for cp in CODES_POSTAUX:
             toutes.extend(scraper_2ememain_vente(page, cp))
             time.sleep(1.2)
-
-            toutes.extend(scraper_facebook_marketplace(page, cp))
-            time.sleep(1.5)
 
             urls_portails = [
                 ("Immoweb", f"https://www.immoweb.be/fr/recherche/maison-et-appartement/a-vendre/{cp}"),
