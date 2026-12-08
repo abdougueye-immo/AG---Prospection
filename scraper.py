@@ -3,7 +3,7 @@ import os
 import re
 import time
 from datetime import datetime
-from urllib.parse import quote
+from urllib.parse import quote, urljoin
 
 from bs4 import BeautifulSoup
 import gspread
@@ -11,11 +11,13 @@ from google.oauth2.service_account import Credentials
 from playwright.sync_api import sync_playwright
 
 # ==========================================
-# CONFIGURATION STRICTE : VENTE + PARTICULIERS
+# CONFIGURATION : VENTE + PARTICULIERS
 # ==========================================
 CODES_POSTAUX = ["4100", "4020", "4040", "4101", "4102", "4500", "4540"]
-MAX_ANNONCES_PAR_SOURCE = 25
-SCORE_MINIMUM = 2
+MAX_FICHES_2EMEMAIN_PAR_CP = 12
+MAX_FICHES_PORTAIL_PAR_CP = 6
+# 1 = garde les annonces avec au moins un indice particulier ou un numéro visible sans trace d'agence
+SCORE_MINIMUM = 1
 
 COMMUNES_PAR_CP = {
     "4100": ["seraing", "ougrée", "4100"],
@@ -32,33 +34,26 @@ SCOPES = [
     "https://www.googleapis.com/auth/drive",
 ]
 
-SIGNAUX_AGENCE_FORTS = [
-    "agence",
-    "immobilière",
-    "immobilier",
-    "immo ",
-    "bureau",
-    "ipi",
+# Indices nets d'agence / professionnel (sans rejeter "bureau" tout seul)
+SIGNAUX_AGENCE_NETS = [
+    "agence immobilière",
+    "agence immo",
+    "bureau immobilier",
+    "n° ipi",
+    "ipi ",
     "frais d'agence",
     "honoraires",
-    "commission",
-    "mandat",
     "estimation offerte",
     "notre équipe",
     "nos bureaux",
+    "vendeur professionnel",
+    "professionnel",
     "srl",
     "sprl",
-    "sa ",
     "s.a.",
-    "bv ",
-    "vzw",
-    "asbl",
-    "real estate",
     "makelaar",
     "vastgoed",
-    "immoweb",
-    "zimmo",
-    "immovlan",
+    "real estate",
 ]
 
 SIGNAUX_LOCATION = [
@@ -68,8 +63,7 @@ SIGNAUX_LOCATION = [
     "€/mois",
     "eur/mois",
     "garantie locative",
-    "charges communes",
-    "bail",
+    "bail de location",
     "colocation",
     "kot",
     "te huur",
@@ -85,8 +79,6 @@ SIGNAUX_PARTICULIER = [
     "nous vendons",
     "vend sa maison",
     "vend son appartement",
-    "vend maison",
-    "vend appartement",
     "ma maison",
     "mon appartement",
     "notre maison",
@@ -116,10 +108,9 @@ def get_sheet():
 
 
 def formater_numero_belge(raw: str) -> str:
-    chiffres = re.sub(r"[^\d+]", "", raw)
+    chiffres = re.sub(r"[^\d+]", "", raw or "")
     if chiffres.startswith("0032"):
         chiffres = "+32" + chiffres[4:]
-    # Évite les suites trop courtes ou trop longues (ex. prix, codes postaux, dates)
     digits_only = re.sub(r"\D", "", chiffres)
     if len(digits_only) < 9 or len(digits_only) > 12:
         return ""
@@ -127,7 +118,6 @@ def formater_numero_belge(raw: str) -> str:
 
 
 def extraire_telephone(soup: BeautifulSoup, texte: str) -> str:
-    # 1. Cherche d'abord un lien tel: explicite
     for a in soup.find_all("a", href=True):
         href = a["href"].strip()
         if href.lower().startswith("tel:"):
@@ -135,13 +125,11 @@ def extraire_telephone(soup: BeautifulSoup, texte: str) -> str:
             if num:
                 return num
 
-    # 2. Cherche en priorité un numéro mobile belge (04xx ou +32 4xx)
     for match in re.finditer(r"((?:\+32\s?|0032\s?|0)4\d(?:[\s./-]?\d){6,8})", texte):
         num = formater_numero_belge(match.group(1))
         if num:
             return num
 
-    # 3. Cherche un numéro fixe belge (ex. 04..., 085..., 019..., etc.)
     for match in re.finditer(r"((?:\+32\s?|0032\s?|0)[1-9]\d(?:[\s./-]?\d){6,8})", texte):
         num = formater_numero_belge(match.group(1))
         if num:
@@ -158,71 +146,67 @@ def extraire_prix(texte: str) -> str:
 
 
 def detecter_statut(texte: str) -> str:
-    t = texte.lower()
+    t = (texte or "").lower()
     if "sous option" in t or "option" in t or "onder optie" in t:
         return "Sous option"
     return "Disponible"
 
 
 def correspond_au_secteur(texte: str, cp: str) -> bool:
-    t = texte.lower()
+    t = (texte or "").lower()
     mots_secteur = COMMUNES_PAR_CP.get(cp, [cp])
     return any(mot in t for mot in mots_secteur)
 
 
 def est_location(texte: str) -> bool:
-    t = texte.lower()
+    t = (texte or "").lower()
     return any(mot in t for mot in SIGNAUX_LOCATION)
 
 
-def evaluer_particulier_strict(texte: str, telephone: str, source: str, cp: str) -> tuple[bool, int, str]:
-    t = texte.lower()
+def evaluer_fiche(texte: str, telephone: str, source: str, cp: str) -> tuple[bool, int, str]:
+    t = (texte or "").lower()
 
     if est_location(t):
-        return False, -99, "Rejeté (location détectée)"
+        return False, -99, "Location"
 
-    for mot in SIGNAUX_AGENCE_FORTS:
+    for mot in SIGNAUX_AGENCE_NETS:
         if mot in t:
-            return False, -10, f"Rejeté (indice agence : {mot.strip()})"
+            return False, -10, f"Agence ({mot.strip()})"
 
     if re.search(r"\bbe\s?[01]\d{3}[.\s]?\d{3}[.\s]?\d{3}\b", t):
-        return False, -10, "Rejeté (numéro TVA entreprise BE)"
+        return False, -10, "TVA entreprise BE"
 
     score = 0
     indices = []
 
-    if source == "2ememain":
-        if "professionnel" in t:
-            return False, -10, "Rejeté (vendeur professionnel 2ememain)"
-        if "particulier" in t:
-            score += 3
-            indices.append("particulier 2ememain")
+    if source == "2ememain" and "particulier" in t:
+        score += 3
+        indices.append("particulier 2ememain")
 
     for mot in SIGNAUX_PARTICULIER:
         if mot in t:
             score += 2
             indices.append(mot)
 
-    if "à vendre" in t or "a vendre" in t or "vente" in t or "maison" in t or "appartement" in t:
+    if "à vendre" in t or "a vendre" in t or "vente" in t:
         score += 1
-        indices.append("vente/bien")
+        indices.append("vente")
 
-    if telephone and re.match(r"^(\+32|0032|0)4\d", telephone):
-        score += 1
-        indices.append("mobile")
+    if telephone:
+        score += 2
+        indices.append("tél trouvé")
 
     if correspond_au_secteur(t, cp):
         score += 1
         indices.append(f"CP {cp}")
 
     prix = extraire_prix(texte)
-    resume = ", ".join(dict.fromkeys(indices)) if indices else "aucun signal particulier"
+    resume = ", ".join(dict.fromkeys(indices)) if indices else "peu d'indices"
     notes_parties = [f"Score {score} ({resume})"]
     if prix:
         notes_parties.append(prix)
 
-    est_valide = score >= SCORE_MINIMUM
-    return est_valide, score, " | ".join(notes_parties)
+    return score >= SCORE_MINIMUM, score, " | ".join(notes_parties)
 
 
 def cliquer_affichage_telephone(page):
@@ -238,7 +222,6 @@ def cliquer_affichage_telephone(page):
 
 
 def scraper_2ememain_vente(page, cp: str) -> list[dict]:
-    """Recherche d'annonces immobilières à vendre de particuliers sur 2ememain.be"""
     resultats = []
     url = f"https://www.2ememain.be/q/{quote(cp)}/immobilier/#f:10884"
     try:
@@ -249,14 +232,16 @@ def scraper_2ememain_vente(page, cp: str) -> list[dict]:
         return resultats
 
     liens = []
-    for a in page.locator("a[href*='/v/']").all()[:MAX_ANNONCES_PAR_SOURCE]:
+    for a in page.locator("a[href*='/v/']").all():
         href = a.get_attribute("href")
         if href and "/v/" in href:
-            full_url = href if href.startswith("http") else f"https://www.2ememain.be{href}"
+            full_url = urljoin("https://www.2ememain.be", href)
             if full_url not in liens:
                 liens.append(full_url)
+        if len(liens) >= MAX_FICHES_2EMEMAIN_PAR_CP:
+            break
 
-    for lien in liens[:12]:
+    for lien in liens:
         try:
             page.goto(lien, wait_until="domcontentloaded", timeout=25000)
             page.wait_for_timeout(1500)
@@ -267,20 +252,17 @@ def scraper_2ememain_vente(page, cp: str) -> list[dict]:
             body_text = soup.get_text(" ", strip=True)
 
             tel = extraire_telephone(soup, body_text)
-            valide, _, notes = evaluer_particulier_strict(body_text, tel, "2ememain", cp)
+            valide, _, notes = evaluer_fiche(body_text, tel, "2ememain", cp)
             if not valide:
                 continue
 
-            statut = detecter_statut(body_text)
             titre = soup.title.string.strip() if soup.title and soup.title.string else f"Secteur {cp}"
-            adresse = f"{cp} - {titre[:80]}"
-
             resultats.append({
                 "date": datetime.now().strftime("%Y-%m-%d %H:%M"),
                 "source": "2ememain",
-                "adresse": adresse,
+                "adresse": f"{cp} - {titre[:80]}",
                 "telephone": tel or "Non visible",
-                "statut": statut,
+                "statut": detecter_statut(body_text),
                 "lien": lien,
                 "notes": notes,
             })
@@ -291,41 +273,64 @@ def scraper_2ememain_vente(page, cp: str) -> list[dict]:
     return resultats
 
 
-def scraper_portail_vente(page, nom_source: str, url: str, cp: str) -> list[dict]:
-    """Scan des portails belges en vente avec contrôle strict particulier / anti-agence."""
+def scraper_portail_approfondi(page, nom_source: str, base_url: str, url_recherche: str, cp: str) -> list[dict]:
+    """Repère les liens de vente puis ouvre chaque fiche retenue pour vérifier le contenu et le numéro."""
     resultats = []
     try:
-        page.goto(url, wait_until="domcontentloaded", timeout=30000)
+        page.goto(url_recherche, wait_until="domcontentloaded", timeout=30000)
         page.wait_for_timeout(2500)
-        html = page.content()
-        soup = BeautifulSoup(html, "html.parser")
+        html_liste = page.content()
+        soup_liste = BeautifulSoup(html_liste, "html.parser")
 
+        candidats = []
         vus = set()
-        for a in soup.find_all("a", href=True):
+        for a in soup_liste.find_all("a", href=True):
             href = a["href"]
-            if any(mot in href.lower() for mot in ["annonce", "detail", "classified", "pand", "maison", "appartement"]):
-                full_url = href if href.startswith("http") else f"https://{nom_source.lower()}.be{href}"
+            if any(mot in href.lower() for mot in ["annonce", "detail", "classified", "pand", "maison", "appartement", "immo"]):
+                full_url = urljoin(base_url, href)
                 if full_url in vus or not full_url.startswith("http"):
                     continue
                 vus.add(full_url)
 
                 bloc_text = a.parent.get_text(" ", strip=True) if a.parent else a.get_text(" ", strip=True)
-                tel = extraire_telephone(soup, bloc_text)
-                valide, _, notes = evaluer_particulier_strict(bloc_text, tel, nom_source, cp)
+                if est_location(bloc_text):
+                    continue
+                if any(mot in bloc_text.lower() for mot in SIGNAUX_AGENCE_NETS):
+                    continue
+
+                candidats.append(full_url)
+                if len(candidats) >= MAX_FICHES_PORTAIL_PAR_CP:
+                    break
+
+        for lien in candidats:
+            try:
+                page.goto(lien, wait_until="domcontentloaded", timeout=25000)
+                page.wait_for_timeout(1500)
+                cliquer_affichage_telephone(page)
+
+                html_fiche = page.content()
+                soup_fiche = BeautifulSoup(html_fiche, "html.parser")
+                body_fiche = soup_fiche.get_text(" ", strip=True)
+
+                tel = extraire_telephone(soup_fiche, body_fiche)
+                valide, _, notes = evaluer_fiche(body_fiche, tel, nom_source, cp)
                 if not valide:
                     continue
 
+                titre = soup_fiche.title.string.strip() if soup_fiche.title and soup_fiche.title.string else "Bien repéré"
                 resultats.append({
                     "date": datetime.now().strftime("%Y-%m-%d %H:%M"),
                     "source": nom_source,
-                    "adresse": f"{cp} - {bloc_text[:80] or 'Bien repéré'}",
+                    "adresse": f"{cp} - {titre[:80]}",
                     "telephone": tel or "Non visible",
-                    "statut": detecter_statut(bloc_text),
-                    "lien": full_url,
+                    "statut": detecter_statut(body_fiche),
+                    "lien": lien,
                     "notes": notes,
                 })
-                if len(resultats) >= MAX_ANNONCES_PAR_SOURCE:
-                    break
+                time.sleep(0.8)
+            except Exception as e:
+                print(f"[{nom_source}] Erreur fiche {lien}: {e}")
+
     except Exception as e:
         print(f"[{nom_source}] Erreur sur {cp}: {e}")
 
@@ -351,19 +356,21 @@ def collecter_annonces() -> list[dict]:
 
         for cp in CODES_POSTAUX:
             toutes.extend(scraper_2ememain_vente(page, cp))
-            time.sleep(1.2)
+            time.sleep(1.0)
 
-            urls_portails = [
-                ("Immoweb", f"https://www.immoweb.be/fr/recherche/maison-et-appartement/a-vendre/{cp}"),
-                ("Zimmo", f"https://www.zimmo.be/fr/immobiliers/?q={cp}"),
-                ("Immovlan", f"https://immovlan.be/fr/immobilier/a-vendre?postalCodes={cp}"),
+            portails = [
+                ("Immoweb", "https://www.immoweb.be", f"https://www.immoweb.be/fr/recherche/maison-et-appartement/a-vendre/{cp}"),
+                ("Zimmo", "https://www.zimmo.be", f"https://www.zimmo.be/fr/immobiliers/?q={cp}"),
+                ("Immovlan", "https://immovlan.be", f"https://immovlan.be/fr/immobilier/a-vendre?postalCodes={cp}"),
             ]
-            for nom, url in urls_portails:
-                toutes.extend(scraper_portail_vente(page, nom, url, cp))
-                time.sleep(1.2)
+            for nom, base_url, url_rech in portails:
+                toutes.extend(scraper_portail_approfondi(page, nom, base_url, url_rech, cp))
+                time.sleep(1.0)
 
         browser.close()
 
+    avec_tel = sum(1 for x in toutes if x["telephone"] not in ("", "Non visible"))
+    print(f"Annonces retenues : {len(toutes)} (dont {avec_tel} avec numéro détecté).")
     return toutes
 
 
